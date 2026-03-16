@@ -1,15 +1,21 @@
 import { useState, useRef, useEffect } from 'react';
-import { MessageCircle, X, ThumbsUp, ThumbsDown, Send, Smile, Paperclip } from 'lucide-react';
+import { MessageCircle, X, ThumbsUp, ThumbsDown, Send, Smile, Paperclip, FileText, Image as ImageIcon } from 'lucide-react';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Avatar } from './ui/avatar';
 import { ScrollArea } from './ui/scroll-area';
+import { NotificationBell } from './NotificationBell';
+import { aiService } from '../services/aiService';
+import { useAuth } from '../contexts/AuthContext';
 
 interface Message {
   id: string;
   text: string;
   sender: 'user' | 'bot';
   timestamp: Date;
+  fileId?: string;
+  fileName?: string;
+  fileType?: string;
 }
 
 const botResponses: { [key: string]: string } = {
@@ -29,7 +35,9 @@ const botResponses: { [key: string]: string } = {
 };
 
 export function ChatBot() {
+  const { user } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
+  const [isThinking, setIsThinking] = useState(false);
   const [messages, setMessages] = useState<Message[]>([
     {
       id: '1',
@@ -42,6 +50,8 @@ export function ChatBot() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const [likedMessages, setLikedMessages] = useState<Set<string>>(new Set());
   const [dislikedMessages, setDislikedMessages] = useState<Set<string>>(new Set());
+  const [uploadedFile, setUploadedFile] = useState<{id: string; name: string; type: string} | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -77,29 +87,77 @@ export function ChatBot() {
     return botResponses.default;
   };
 
-  const handleSendMessage = () => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('userId', user?.id?.toString() || 'anonymous');
+
+    try {
+      const response = await fetch('http://localhost:8088/api/ai/upload-file', {
+        method: 'POST',
+        body: formData,
+      });
+      const data = await response.json();
+      
+      if (data.success) {
+        setUploadedFile(data.file);
+        const botMessage: Message = {
+          id: Date.now().toString(),
+          text: data.message,
+          sender: 'bot',
+          timestamp: new Date(),
+        };
+        setMessages((prev) => [...prev, botMessage]);
+      }
+    } catch (err) {
+      console.error('Upload error:', err);
+    }
+  };
+
+  const handleSendMessage = async () => {
     if (!inputValue.trim()) return;
+
+    const textToSend = inputValue;
+    const fileId = uploadedFile?.id;
 
     const userMessage: Message = {
       id: Date.now().toString(),
-      text: inputValue,
+      text: textToSend,
       sender: 'user',
       timestamp: new Date(),
+      fileId: fileId,
+      fileName: uploadedFile?.name,
+      fileType: uploadedFile?.type,
     };
 
     setMessages((prev) => [...prev, userMessage]);
     setInputValue('');
+    setUploadedFile(null);
 
-    // Simulate bot response after a short delay
-    setTimeout(() => {
+    setIsThinking(true);
+    try {
+      const reply = await aiService.getResponse(textToSend, user?.id, fileId);
       const botMessage: Message = {
         id: (Date.now() + 1).toString(),
-        text: getBotResponse(inputValue),
+        text: reply || getBotResponse(textToSend),
         sender: 'bot',
         timestamp: new Date(),
       };
       setMessages((prev) => [...prev, botMessage]);
-    }, 800);
+    } catch (err) {
+      const botMessage: Message = {
+        id: (Date.now() + 2).toString(),
+        text: getBotResponse(textToSend),
+        sender: 'bot',
+        timestamp: new Date(),
+      };
+      setMessages((prev) => [...prev, botMessage]);
+    } finally {
+      setIsThinking(false);
+    }
   };
 
   const handleKeyPress = (e: React.KeyboardEvent) => {
@@ -147,14 +205,16 @@ export function ChatBot() {
 
   return (
     <>
-      {/* Floating Button */}
       {!isOpen && (
-        <Button
-          onClick={() => setIsOpen(true)}
-          className="fixed bottom-6 right-6 h-14 w-14 rounded-full shadow-lg bg-gradient-to-br from-blue-500 to-purple-600 hover:from-blue-600 hover:to-purple-700 z-50 p-0"
-        >
-          <MessageCircle className="h-6 w-6 text-white" />
-        </Button>
+        <>
+          <NotificationBell userId={user?.id || 0} />
+          <Button
+            onClick={() => setIsOpen(true)}
+            className="fixed bottom-6 right-6 h-14 w-14 rounded-full shadow-lg bg-gradient-to-br from-blue-500 to-purple-600 hover:from-blue-600 hover:to-purple-700 z-50 p-0"
+          >
+            <MessageCircle className="h-6 w-6 text-white" />
+          </Button>
+        </>
       )}
 
       {/* Chat Window */}
@@ -184,7 +244,7 @@ export function ChatBot() {
           </div>
 
           {/* Messages Area */}
-          <ScrollArea className="flex-1 p-4">
+          <div className="flex-1 overflow-y-auto p-4">
             <div className="space-y-4">
               {messages.map((message) => (
                 <div
@@ -200,14 +260,61 @@ export function ChatBot() {
                       </Avatar>
                     )}
                     <div className="flex flex-col gap-1">
-                      <div
-                        className={`rounded-2xl px-4 py-2 whitespace-pre-line ${
-                          message.sender === 'user'
-                            ? 'bg-gradient-to-r from-blue-500 to-purple-600 text-white'
-                            : 'bg-gray-100 text-gray-800'
-                        }`}
-                      >
-                        <p className="text-sm">{message.text}</p>
+                      <div>
+                        {message.fileName && (
+                          <div className="mb-2 flex items-center gap-2 text-xs bg-white/20 rounded-lg px-3 py-2">
+                            {message.fileType === 'image' ? <ImageIcon className="h-4 w-4" /> : <FileText className="h-4 w-4" />}
+                            <span>{message.fileName}</span>
+                          </div>
+                        )}
+                        <div
+                          className={`rounded-2xl px-4 py-2 whitespace-pre-line ${
+                            message.sender === 'user'
+                              ? 'bg-gradient-to-r from-blue-500 to-purple-600 text-white'
+                              : 'bg-gray-100 text-gray-800'
+                          }`}
+                        >
+                        {/** Render text and inline images. Image markers are of the form: `[Image] <url>` */}
+                        <div className="text-sm">
+                          {(() => {
+                            const text = message.text || '';
+                            const parts: Array<{ type: 'text' | 'image'; value: string }> = [];
+                            const re = /\[Image\]\s*(https?:\/\/\S+)/g;
+                            let lastIndex = 0;
+                            let m: RegExpExecArray | null;
+                            while ((m = re.exec(text)) !== null) {
+                              if (m.index > lastIndex) {
+                                parts.push({ type: 'text', value: text.slice(lastIndex, m.index) });
+                              }
+                              parts.push({ type: 'image', value: m[1] });
+                              lastIndex = re.lastIndex;
+                            }
+                            if (lastIndex < text.length) {
+                              parts.push({ type: 'text', value: text.slice(lastIndex) });
+                            }
+
+                            // If no image pattern found, render the whole text as single part
+                            const toRender = parts.length ? parts : [{ type: 'text', value: text }];
+
+                            return toRender.map((p, i) =>
+                              p.type === 'text' ? (
+                                <span key={i} className="whitespace-pre-line">
+                                  {p.value}
+                                </span>
+                              ) : (
+                                <div key={i} className="mt-2">
+                                  <img
+                                    src={p.value}
+                                    alt="assistant-image"
+                                    className="rounded max-h-48 max-w-full object-contain"
+                                    loading="lazy"
+                                  />
+                                </div>
+                              )
+                            );
+                          })()}
+                        </div>
+                      </div>
                       </div>
                       {message.sender === 'bot' && (
                         <div className="flex items-center gap-2 ml-2">
@@ -241,9 +348,23 @@ export function ChatBot() {
                   </div>
                 </div>
               ))}
+              {isThinking && (
+                <div className="flex justify-start">
+                  <div className="flex items-start gap-2 max-w-[85%]">
+                    <Avatar className="h-8 w-8 bg-gradient-to-br from-blue-500 to-purple-600 flex-shrink-0">
+                      <div className="flex items-center justify-center h-full w-full">
+                        <MessageCircle className="h-4 w-4 text-white" />
+                      </div>
+                    </Avatar>
+                    <div className="rounded-2xl px-4 py-2 bg-gray-100 text-gray-800">
+                      <p className="text-sm">Đang trả lời<span className="ml-1">...</span></p>
+                    </div>
+                  </div>
+                </div>
+              )}
               <div ref={messagesEndRef} />
             </div>
-          </ScrollArea>
+          </div>
 
           {/* Footer with branding */}
           <div className="px-4 py-2 border-t border-gray-200 bg-gray-50">
@@ -255,6 +376,15 @@ export function ChatBot() {
 
           {/* Input Area */}
           <div className="p-4 border-t border-gray-200">
+            {uploadedFile && (
+              <div className="mb-2 flex items-center gap-2 bg-blue-50 rounded-lg px-3 py-2 text-sm">
+                {uploadedFile.type === 'image' ? <ImageIcon className="h-4 w-4 text-blue-500" /> : <FileText className="h-4 w-4 text-blue-500" />}
+                <span className="flex-1 text-gray-700">{uploadedFile.name}</span>
+                <button onClick={() => setUploadedFile(null)} className="text-gray-400 hover:text-gray-600">
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            )}
             <div className="flex items-center gap-2">
               <div className="flex-1 flex items-center gap-2 bg-gray-100 rounded-full px-4 py-2">
                 <Input
@@ -272,9 +402,17 @@ export function ChatBot() {
                   >
                     <Smile className="h-4 w-4" />
                   </Button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*,.pdf,.docx,.doc"
+                    onChange={handleFileUpload}
+                    className="hidden"
+                  />
                   <Button
                     variant="ghost"
                     size="icon"
+                    onClick={() => fileInputRef.current?.click()}
                     className="h-8 w-8 text-gray-400 hover:text-gray-600 hover:bg-transparent"
                   >
                     <Paperclip className="h-4 w-4" />

@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Test Workspace Isolation</title>
+</head>
+<body>
+    <h1>Test Workspace Isolation</h1>
+    <button onclick="clearAndReload()">Clear Cache & Reload</button>
+    <script>
+        function clearAndReload() {
+            localStorage.clear();
+            sessionStorage.clear();
+            location.reload();
+        }
+    </script>
+</body>
+</html>

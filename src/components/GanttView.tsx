@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { Card, CardContent } from './ui/card';
 import { Button } from './ui/button';
 import { Calendar as CalendarComponent } from './ui/calendar';
@@ -19,8 +19,12 @@ import {
   Trash2,
   Pencil
 } from 'lucide-react';
+import { Pagination } from './ui/pagination';
 import { useData } from './DataContext';
 import { toast } from 'sonner';
+import { useWorkspace } from '../contexts/WorkspaceContext';
+import { useAuth } from '../contexts/AuthContext';
+import axios from 'axios';
 
 const monthNames = [
   'Tháng 1', 'Tháng 2', 'Tháng 3', 'Tháng 4', 'Tháng 5', 'Tháng 6',
@@ -41,10 +45,21 @@ const eventColors = [
 ];
 
 export function GanttView() {
-  const { projects, tasks, events, addEvent, deleteEvent } = useData();
+  const { projects: contextProjects, tasks: contextTasks } = useData();
+  const { currentWorkspace } = useWorkspace();
+  const { user } = useAuth();
   const [currentDate, setCurrentDate] = useState(new Date());
   const [selectedDate, setSelectedDate] = useState<Date | undefined>(new Date());
   const [isAddEventOpen, setIsAddEventOpen] = useState(false);
+  const [isDetailDialogOpen, setIsDetailDialogOpen] = useState(false);
+  const [isEditEventOpen, setIsEditEventOpen] = useState(false);
+  const [selectedItem, setSelectedItem] = useState<any>(null);
+  const [currentPage, setCurrentPage] = useState(1);
+  const itemsPerPage = 9;
+  const [projects, setProjects] = useState<any[]>([]);
+  const [tasks, setTasks] = useState<any[]>([]);
+  const [events, setEvents] = useState<any[]>([]);
+  const [eventServiceAvailable, setEventServiceAvailable] = useState(true);
   const [newEvent, setNewEvent] = useState({
     title: '',
     description: '',
@@ -55,6 +70,93 @@ export function GanttView() {
     color: '#3b82f6',
     type: 'event' as 'event' | 'busy' | 'meeting' | 'deadline' | 'other',
   });
+
+  useEffect(() => {
+    if (currentWorkspace) {
+      loadData();
+    }
+  }, [currentWorkspace]);
+
+  useEffect(() => {
+    if (!currentWorkspace || !user) return;
+    const interval = setInterval(() => {
+      loadData();
+    }, 3000);
+    return () => clearInterval(interval);
+  }, [currentWorkspace, user]);
+
+  const loadData = async () => {
+    if (!currentWorkspace || !user) return;
+    try {
+      const projectsRes = await axios.get(
+        `http://localhost:8083/api/projects?companyId=${currentWorkspace.id}`,
+        { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }, timeout: 3000 }
+      );
+      
+      const projectsWithProgress = await Promise.all(
+        projectsRes.data.map(async (project: any) => {
+          try {
+            const tasksRes = await axios.get(
+              `http://localhost:8083/api/projects/${project.id}/tasks`,
+              { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }, timeout: 3000 }
+            );
+            const tasks = tasksRes.data;
+            const completedTasks = tasks.filter((t: any) => t.status === 'Hoàn thành').length;
+            const totalTasks = tasks.length;
+            const calculatedProgress = totalTasks === 0 ? 0 : Math.round((completedTasks / totalTasks) * 100);
+            return { ...project, progress: calculatedProgress };
+          } catch (error) {
+            return project;
+          }
+        })
+      );
+      
+      setProjects(projectsWithProgress);
+
+      const allTasks: any[] = [];
+      for (const project of projectsWithProgress) {
+        try {
+          const tasksRes = await axios.get(
+            `http://localhost:8083/api/projects/${project.id}/tasks`,
+            { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }, timeout: 3000 }
+          );
+          const tasksWithAssignee = await Promise.all(
+            tasksRes.data.map(async (task: any) => {
+              try {
+                const userRes = await axios.get(
+                  `http://localhost:8081/api/users/${task.assigneeId}`,
+                  { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` } }
+                );
+                return { ...task, assignee: userRes.data.fullName };
+              } catch (error) {
+                return { ...task, assignee: 'Unknown' };
+              }
+            })
+          );
+          allTasks.push(...tasksWithAssignee);
+        } catch (error) {
+          console.error(`Failed to load tasks for project ${project.id}:`, error);
+        }
+      }
+      setTasks(allTasks);
+
+      const eventsRes = await axios.get(
+        `http://localhost:8084/api/events?companyId=${currentWorkspace.id}&userId=${user.id}`,
+        { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }, timeout: 3000 }
+      );
+      setEvents(eventsRes.data);
+      setEventServiceAvailable(true);
+    } catch (error: any) {
+      if (error.code === 'ECONNABORTED' || error.code === 'ERR_NETWORK' || !error.response) {
+        setEventServiceAvailable(false);
+        setEvents([]);
+        setProjects([]);
+        setTasks([]);
+      } else {
+        console.error('Failed to load data:', error);
+      }
+    }
+  };
 
   // Get days in month with week rows
   const getDaysInMonth = (date: Date) => {
@@ -114,42 +216,66 @@ export function GanttView() {
 
     // Add custom events
     events.forEach(event => {
-      const eventStartDate = new Date(event.startDate);
-      const eventEndDate = new Date(event.endDate);
+      const eventStartDate = new Date(event.startTime);
+      eventStartDate.setHours(0, 0, 0, 0);
+      const eventEndDate = new Date(event.endTime);
+      eventEndDate.setHours(0, 0, 0, 0);
       
-      // Check if event overlaps with this week
-      const weekStart = week[0].date;
-      const weekEnd = week[6].date;
+      const weekStart = new Date(week[0].date);
+      weekStart.setHours(0, 0, 0, 0);
+      const weekEnd = new Date(week[6].date);
+      weekEnd.setHours(0, 0, 0, 0);
       
       if (eventStartDate <= weekEnd && eventEndDate >= weekStart) {
-        // Calculate start and end positions within the week
         let startCol = 0;
-        let span = 7;
+        let endCol = 6;
         
+        // Find start column
         for (let i = 0; i < week.length; i++) {
-          const dayDate = week[i].date.toISOString().split('T')[0];
-          if (dayDate === event.startDate) {
+          const dayDate = new Date(week[i].date);
+          dayDate.setHours(0, 0, 0, 0);
+          if (dayDate.getTime() === eventStartDate.getTime()) {
             startCol = i;
+            break;
           }
-          if (dayDate === event.endDate) {
-            span = i - startCol + 1;
+          if (dayDate > eventStartDate && i > 0) {
+            startCol = i - 1;
             break;
           }
         }
         
-        // Adjust for events that start before or end after this week
+        // Find end column
+        for (let i = week.length - 1; i >= 0; i--) {
+          const dayDate = new Date(week[i].date);
+          dayDate.setHours(0, 0, 0, 0);
+          if (dayDate.getTime() === eventEndDate.getTime()) {
+            endCol = i;
+            break;
+          }
+          if (dayDate < eventEndDate && i < week.length - 1) {
+            endCol = i + 1;
+            break;
+          }
+        }
+        
+        // Adjust if event starts before this week
         if (eventStartDate < weekStart) {
           startCol = 0;
         }
+        
+        // Adjust if event ends after this week
         if (eventEndDate > weekEnd) {
-          span = 7 - startCol;
+          endCol = 6;
         }
+        
+        const span = endCol - startCol + 1;
         
         weekEvents.push({
           ...event,
           startCol,
           span,
           id: `event-${event.id}`,
+          color: '#3b82f6',
         });
       }
     });
@@ -158,32 +284,58 @@ export function GanttView() {
     projects.forEach(project => {
       if (project.status === 'Đang thực hiện') {
         const projectStartDate = new Date(project.startDate);
+        projectStartDate.setHours(0, 0, 0, 0);
         const projectEndDate = new Date(project.endDate);
+        projectEndDate.setHours(0, 0, 0, 0);
         
-        const weekStart = week[0].date;
-        const weekEnd = week[6].date;
+        const weekStart = new Date(week[0].date);
+        weekStart.setHours(0, 0, 0, 0);
+        const weekEnd = new Date(week[6].date);
+        weekEnd.setHours(0, 0, 0, 0);
         
         if (projectStartDate <= weekEnd && projectEndDate >= weekStart) {
           let startCol = 0;
-          let span = 7;
+          let endCol = 6;
           
+          // Find start column
           for (let i = 0; i < week.length; i++) {
-            const dayDate = week[i].date.toISOString().split('T')[0];
-            if (dayDate === project.startDate) {
+            const dayDate = new Date(week[i].date);
+            dayDate.setHours(0, 0, 0, 0);
+            if (dayDate.getTime() === projectStartDate.getTime()) {
               startCol = i;
+              break;
             }
-            if (dayDate === project.endDate) {
-              span = i - startCol + 1;
+            if (dayDate > projectStartDate && i > 0) {
+              startCol = i - 1;
               break;
             }
           }
           
+          // Find end column
+          for (let i = week.length - 1; i >= 0; i--) {
+            const dayDate = new Date(week[i].date);
+            dayDate.setHours(0, 0, 0, 0);
+            if (dayDate.getTime() === projectEndDate.getTime()) {
+              endCol = i;
+              break;
+            }
+            if (dayDate < projectEndDate && i < week.length - 1) {
+              endCol = i + 1;
+              break;
+            }
+          }
+          
+          // Adjust if project starts before this week
           if (projectStartDate < weekStart) {
             startCol = 0;
           }
+          
+          // Adjust if project ends after this week
           if (projectEndDate > weekEnd) {
-            span = 7 - startCol;
+            endCol = 6;
           }
+          
+          const span = endCol - startCol + 1;
           
           weekEvents.push({
             id: `project-${project.id}`,
@@ -207,15 +359,15 @@ export function GanttView() {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    // Add ongoing projects
+    // Add ongoing projects (not completed)
     projects.forEach(project => {
-      if (project.status === 'Đang thực hiện') {
+      if (project.status !== 'Hoàn thành') {
         const endDate = new Date(project.endDate);
         upcoming.push({
           id: `project-${project.id}`,
           title: project.name,
           date: endDate,
-          type: 'Dự án đang làm',
+          type: project.status === 'Đang thực hiện' ? 'Dự án đang làm' : 'Dự án',
           color: project.color,
           info: `${project.progress}% hoàn thành`,
           status: project.status,
@@ -245,24 +397,26 @@ export function GanttView() {
       }
     });
 
-    // Add upcoming events
+    // Add all events (including past ones for now)
     events.forEach(event => {
-      const eventDate = new Date(event.startDate);
-      if (eventDate >= today) {
-        upcoming.push({
-          id: `event-${event.id}`,
-          title: event.title,
-          date: eventDate,
-          type: 'Sự kiện sắp tới',
-          color: event.color,
-          info: event.startTime ? `${event.startTime}${event.endTime ? ' - ' + event.endTime : ''}` : '',
-          isProject: false
-        });
-      }
+      const eventDate = new Date(event.startTime);
+      const startTime = new Date(event.startTime).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+      const endTime = event.endTime ? new Date(event.endTime).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }) : '';
+      upcoming.push({
+        id: `event-${event.id}`,
+        title: event.title,
+        date: eventDate,
+        type: 'Sự kiện',
+        color: '#3b82f6',
+        info: `${startTime}${endTime ? ' - ' + endTime : ''}`,
+        description: event.description,
+        createdBy: event.createdBy,
+        isProject: false
+      });
     });
 
-    // Sort by date
-    return upcoming.sort((a, b) => a.date.getTime() - b.date.getTime()).slice(0, 10);
+    // Sort by date (newest first)
+    return upcoming.sort((a, b) => b.date.getTime() - a.date.getTime());
   };
 
   const goToPreviousMonth = () => {
@@ -286,8 +440,93 @@ export function GanttView() {
            date.getFullYear() === today.getFullYear();
   };
 
-  const handleAddEvent = () => {
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const handleAddEvent = async () => {
     if (!newEvent.title || !newEvent.startDate || !newEvent.endDate) {
+      toast.error('Vui lòng điền đầy đủ thông tin!');
+      return;
+    }
+
+    if (!eventServiceAvailable) {
+      toast.error('Dịch vụ sự kiện hiện không khả dụng!');
+      return;
+    }
+
+    if (newEvent.startDate > newEvent.endDate) {
+      toast.error('Ngày kết thúc phải sau ngày bắt đầu!');
+      return;
+    }
+
+    if (!currentWorkspace || !user) return;
+
+    if (isSubmitting) return;
+    
+    setIsSubmitting(true);
+    try {
+      const startDateTime = `${newEvent.startDate}T${newEvent.startTime || '00:00:00'}`;
+      const endDateTime = `${newEvent.endDate}T${newEvent.endTime || '23:59:59'}`;
+
+      await axios.post(
+        'http://localhost:8084/api/events',
+        {
+          companyId: currentWorkspace.id,
+          title: newEvent.title,
+          description: newEvent.description,
+          startTime: startDateTime,
+          endTime: endDateTime,
+          createdBy: user.id,
+        },
+        { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }, timeout: 5000 }
+      );
+      toast.success('Đã thêm sự kiện thành công!');
+      setIsAddEventOpen(false);
+      setNewEvent({
+        title: '',
+        description: '',
+        startDate: '',
+        endDate: '',
+        startTime: '',
+        endTime: '',
+        color: '#3b82f6',
+        type: 'event',
+      });
+      await loadData();
+    } catch (error: any) {
+      if (error.code === 'ECONNABORTED' || error.code === 'ERR_NETWORK' || !error.response) {
+        setEventServiceAvailable(false);
+        toast.error('Dịch vụ sự kiện hiện không khả dụng!');
+      } else {
+        toast.error(error.response?.data?.error || 'Không thể thêm sự kiện!');
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleDeleteEvent = async (eventId: number) => {
+    if (!confirm('Bạn có chắc chắn muốn xóa sự kiện này?')) return;
+    
+    if (isSubmitting) return;
+    
+    setIsSubmitting(true);
+    try {
+      await axios.delete(
+        `http://localhost:8084/api/events/${eventId}`,
+        { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` } }
+      );
+      toast.success('Đã xóa sự kiện!');
+      setIsDetailDialogOpen(false);
+      await loadData();
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Không thể xóa sự kiện!');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleEditEvent = async () => {
+    if (!selectedItem || !newEvent.title || !newEvent.startDate || !newEvent.endDate) {
       toast.error('Vui lòng điền đầy đủ thông tin!');
       return;
     }
@@ -297,28 +536,59 @@ export function GanttView() {
       return;
     }
 
-    addEvent(newEvent);
-    toast.success('Đã thêm sự kiện thành công!');
-    setIsAddEventOpen(false);
-    setNewEvent({
-      title: '',
-      description: '',
-      startDate: '',
-      endDate: '',
-      startTime: '',
-      endTime: '',
-      color: '#3b82f6',
-      type: 'event',
-    });
-  };
+    if (isSubmitting) return;
+    
+    setIsSubmitting(true);
+    try {
+      const eventId = parseInt(selectedItem.id.replace('event-', ''));
+      const startDateTime = `${newEvent.startDate}T${newEvent.startTime || '00:00:00'}`;
+      const endDateTime = `${newEvent.endDate}T${newEvent.endTime || '23:59:59'}`;
 
-  const handleDeleteEvent = (eventId: number) => {
-    deleteEvent(eventId);
-    toast.success('Đã xóa sự kiện!');
+      await axios.put(
+        `http://localhost:8084/api/events/${eventId}`,
+        {
+          title: newEvent.title,
+          description: newEvent.description,
+          startTime: startDateTime,
+          endTime: endDateTime,
+        },
+        { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` } }
+      );
+      toast.success('Đã cập nhật sự kiện!');
+      setIsEditEventOpen(false);
+      setNewEvent({
+        title: '',
+        description: '',
+        startDate: '',
+        endDate: '',
+        startTime: '',
+        endTime: '',
+        color: '#3b82f6',
+        type: 'event',
+      });
+      await loadData();
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Không thể cập nhật sự kiện!');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const weeks = getDaysInMonth(currentDate);
   const upcomingEvents = getUpcomingEvents();
+  
+  const paginatedEvents = useMemo(() => {
+    const startIndex = (currentPage - 1) * itemsPerPage;
+    return upcomingEvents.slice(startIndex, startIndex + itemsPerPage);
+  }, [upcomingEvents, currentPage]);
+
+  const totalPages = Math.ceil(upcomingEvents.length / itemsPerPage);
+
+  useEffect(() => {
+    if (currentPage > totalPages && totalPages > 0) {
+      setCurrentPage(totalPages);
+    }
+  }, [totalPages, currentPage]);
 
   return (
     <div className="h-full flex flex-col space-y-4">
@@ -342,6 +612,11 @@ export function GanttView() {
         </div>
 
         <div className="flex items-center gap-3">
+          {!eventServiceAvailable && (
+            <div className="bg-yellow-50 border border-yellow-200 rounded px-3 py-1 text-xs text-yellow-700">
+              Dịch vụ sự kiện không khả dụng
+            </div>
+          )}
           <p className="text-sm text-gray-600">
             {projects.length} dự án • {tasks.length} công việc • {events.length} sự kiện
           </p>
@@ -451,8 +726,8 @@ export function GanttView() {
                   <Button variant="outline" onClick={() => setIsAddEventOpen(false)}>
                     Hủy
                   </Button>
-                  <Button onClick={handleAddEvent} className="bg-gradient-to-r from-blue-600 to-purple-600">
-                    Thêm sự kiện
+                  <Button onClick={handleAddEvent} className="bg-gradient-to-r from-blue-600 to-purple-600" disabled={isSubmitting}>
+                    {isSubmitting ? 'Đang thêm...' : 'Thêm sự kiện'}
                   </Button>
                 </div>
               </div>
@@ -490,6 +765,26 @@ export function GanttView() {
                       const isCurrentDay = isToday(day.date);
                       const dateStr = day.date.toISOString().split('T')[0];
                       
+                      // Find events/projects that start or end on this day
+                      const dayEvents = [
+                        ...events.filter(e => {
+                          const start = new Date(e.startTime).toISOString().split('T')[0];
+                          const end = new Date(e.endTime).toISOString().split('T')[0];
+                          return start === dateStr || end === dateStr;
+                        }).map(e => ({
+                          title: e.title,
+                          color: '#3b82f6',
+                          isStart: new Date(e.startTime).toISOString().split('T')[0] === dateStr,
+                          isEnd: new Date(e.endTime).toISOString().split('T')[0] === dateStr,
+                        })),
+                        ...projects.filter(p => p.status !== 'Hoàn thành' && (p.startDate === dateStr || p.endDate === dateStr)).map(p => ({
+                          title: p.name,
+                          color: p.color,
+                          isStart: p.startDate === dateStr,
+                          isEnd: p.endDate === dateStr,
+                        }))
+                      ];
+                      
                       return (
                         <div
                           key={dayIndex}
@@ -505,46 +800,24 @@ export function GanttView() {
                           `}>
                             {day.date.getDate()}
                           </div>
-                          {dateStr === '2024-10-28' && (
-                            <div className="text-xs text-gray-600 mt-1">11:55pm busy</div>
-                          )}
+                          <div className="mt-1 space-y-1">
+                            {dayEvents.map((evt, idx) => (
+                              <div 
+                                key={idx}
+                                className="text-xs px-1 py-0.5 rounded truncate"
+                                style={{ backgroundColor: `${evt.color}20`, color: evt.color }}
+                                title={evt.title}
+                              >
+                                {evt.isStart && '▶ '}{evt.isEnd && '◀ '}{evt.title}
+                              </div>
+                            ))}
+                          </div>
                         </div>
                       );
                     })}
                   </div>
                   
-                  {/* Event bars overlay */}
-                  <div className="absolute top-10 left-0 right-0 px-2 space-y-1">
-                    {weekEvents.map((event, eventIndex) => (
-                      <div
-                        key={event.id}
-                        className="grid grid-cols-7 gap-0"
-                        style={{ 
-                          gridColumn: `${event.startCol + 1} / span ${event.span}`,
-                        }}
-                      >
-                        <div
-                          className="col-span-full text-white text-xs px-2 py-1 rounded flex items-center justify-between cursor-pointer hover:opacity-90 transition-opacity group"
-                          style={{ 
-                            backgroundColor: event.color,
-                            gridColumn: `1 / span ${event.span}`,
-                          }}
-                          title={event.title}
-                        >
-                          <span className="truncate">{event.title}</span>
-                          {event.type !== 'project' && (
-                            <button
-                                onClick={() => handleDeleteEvent(event.id.replace("event-", ""))}
-                                className="opacity-0 group-hover:opacity-100 ml-2"
-                                aria-label="Delete event"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                              </button>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
+
                 </div>
               );
             })}
@@ -556,12 +829,131 @@ export function GanttView() {
       <Card>
         <CardContent className="p-4">
           <h3 className="mb-3">Lịch trình sắp tới</h3>
-          {upcomingEvents.length === 0 ? (
+          
+          {/* Detail Dialog */}
+          <Dialog open={isDetailDialogOpen} onOpenChange={setIsDetailDialogOpen}>
+            <DialogContent className="max-w-md">
+              <DialogHeader>
+                <DialogTitle>{selectedItem?.title}</DialogTitle>
+              </DialogHeader>
+              {selectedItem && (
+                <div className="space-y-4">
+                  <div className="flex items-center gap-2">
+                    <Badge variant="secondary">{selectedItem.type}</Badge>
+                    {selectedItem.status && <Badge>{selectedItem.status}</Badge>}
+                    {selectedItem.priority && (
+                      <Badge className={`${
+                        selectedItem.priority === 'Cao' ? 'bg-red-100 text-red-700' :
+                        selectedItem.priority === 'Trung bình' ? 'bg-yellow-100 text-yellow-700' :
+                        'bg-gray-100 text-gray-700'
+                      }`}>
+                        {selectedItem.priority}
+                      </Badge>
+                    )}
+                  </div>
+                  
+                  {selectedItem.description && (
+                    <div>
+                      <Label>Mô tả</Label>
+                      <p className="text-sm text-gray-600 mt-1">{selectedItem.description}</p>
+                    </div>
+                  )}
+                  
+                  <div className="grid grid-cols-2 gap-4">
+                    <div>
+                      <Label>Ngày</Label>
+                      <p className="text-sm text-gray-900 mt-1">
+                        {selectedItem.date.toLocaleDateString('vi-VN')}
+                      </p>
+                    </div>
+                    {selectedItem.info && (
+                      <div>
+                        <Label>Thời gian</Label>
+                        <p className="text-sm text-gray-900 mt-1">{selectedItem.info}</p>
+                      </div>
+                    )}
+                  </div>
+                  
+                  {selectedItem.projectName && (
+                    <div>
+                      <Label>Dự án</Label>
+                      <p className="text-sm text-gray-900 mt-1">{selectedItem.projectName}</p>
+                    </div>
+                  )}
+                  
+                  {selectedItem.assignee && (
+                    <div>
+                      <Label>Người thực hiện</Label>
+                      <p className="text-sm text-gray-900 mt-1">{selectedItem.assignee}</p>
+                    </div>
+                  )}
+                  
+                  <div className="flex justify-between pt-4">
+                    <div className="flex gap-2">
+                      {selectedItem.type === 'Sự kiện' && (
+                        <>
+                          <Button 
+                            variant="outline" 
+                            size="sm"
+                            onClick={() => {
+                              const event = events.find(e => e.id === parseInt(selectedItem.id.replace('event-', '')));
+                              if (event) {
+                                const startDate = new Date(event.startTime);
+                                const endDate = new Date(event.endTime);
+                                setNewEvent({
+                                  title: event.title,
+                                  description: event.description || '',
+                                  startDate: startDate.toISOString().split('T')[0],
+                                  endDate: endDate.toISOString().split('T')[0],
+                                  startTime: startDate.toTimeString().slice(0, 5),
+                                  endTime: endDate.toTimeString().slice(0, 5),
+                                  color: '#3b82f6',
+                                  type: 'event',
+                                });
+                                setIsEditEventOpen(true);
+                                setIsDetailDialogOpen(false);
+                              }
+                            }}
+                          >
+                            <Pencil className="w-4 h-4 mr-2" />
+                            Chỉnh sửa
+                          </Button>
+                          <Button 
+                            variant="destructive" 
+                            size="sm"
+                            onClick={async () => {
+                              const eventId = parseInt(selectedItem.id.replace('event-', ''));
+                              await handleDeleteEvent(eventId);
+                            }}
+                            disabled={isSubmitting}
+                          >
+                            <Trash2 className="w-4 h-4 mr-2" />
+                            {isSubmitting ? 'Đang xóa...' : 'Xóa'}
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                    <Button onClick={() => setIsDetailDialogOpen(false)}>Đóng</Button>
+                  </div>
+                </div>
+              )}
+            </DialogContent>
+          </Dialog>
+          
+          {paginatedEvents.length === 0 ? (
             <p className="text-sm text-gray-500 text-center py-4">Không có lịch trình nào</p>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-              {upcomingEvents.map((event) => (
-                <div key={event.id} className="flex items-start gap-3 p-3 hover:bg-gray-50 rounded-lg cursor-pointer border border-gray-100">
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {paginatedEvents.map((event) => (
+                <div 
+                  key={event.id} 
+                  className="flex items-start gap-3 p-3 hover:bg-gray-50 rounded-lg cursor-pointer border border-gray-100"
+                  onClick={() => {
+                    setSelectedItem(event);
+                    setIsDetailDialogOpen(true);
+                  }}
+                >
                   <div 
                     className="w-1 h-full rounded"
                     style={{ backgroundColor: event.color }}
@@ -612,11 +1004,99 @@ export function GanttView() {
                     </div>
                   </div>
                 </div>
-              ))}
-            </div>
+                ))}
+              </div>
+              {upcomingEvents.length > itemsPerPage && (
+                <Pagination
+                  currentPage={currentPage}
+                  totalPages={totalPages}
+                  onPageChange={setCurrentPage}
+                  itemsPerPage={itemsPerPage}
+                  totalItems={upcomingEvents.length}
+                />
+              )}
+            </>
           )}
         </CardContent>
       </Card>
+
+      {/* Edit Event Dialog */}
+      <Dialog open={isEditEventOpen} onOpenChange={setIsEditEventOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Chỉnh sửa sự kiện</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4 mt-4">
+            <div>
+              <Label htmlFor="edit-title">Tiêu đề *</Label>
+              <Input
+                id="edit-title"
+                value={newEvent.title}
+                onChange={(e) => setNewEvent({ ...newEvent, title: e.target.value })}
+                placeholder="Nhập tiêu đề sự kiện"
+              />
+            </div>
+            <div>
+              <Label htmlFor="edit-description">Mô tả</Label>
+              <Textarea
+                id="edit-description"
+                value={newEvent.description}
+                onChange={(e) => setNewEvent({ ...newEvent, description: e.target.value })}
+                placeholder="Nhập mô tả chi tiết"
+                rows={3}
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <Label htmlFor="edit-startDate">Ngày bắt đầu *</Label>
+                <Input
+                  id="edit-startDate"
+                  type="date"
+                  value={newEvent.startDate}
+                  onChange={(e) => setNewEvent({ ...newEvent, startDate: e.target.value })}
+                />
+              </div>
+              <div>
+                <Label htmlFor="edit-endDate">Ngày kết thúc *</Label>
+                <Input
+                  id="edit-endDate"
+                  type="date"
+                  value={newEvent.endDate}
+                  onChange={(e) => setNewEvent({ ...newEvent, endDate: e.target.value })}
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <Label htmlFor="edit-startTime">Giờ bắt đầu</Label>
+                <Input
+                  id="edit-startTime"
+                  type="time"
+                  value={newEvent.startTime}
+                  onChange={(e) => setNewEvent({ ...newEvent, startTime: e.target.value })}
+                />
+              </div>
+              <div>
+                <Label htmlFor="edit-endTime">Giờ kết thúc</Label>
+                <Input
+                  id="edit-endTime"
+                  type="time"
+                  value={newEvent.endTime}
+                  onChange={(e) => setNewEvent({ ...newEvent, endTime: e.target.value })}
+                />
+              </div>
+            </div>
+            <div className="flex gap-2 justify-end pt-4">
+              <Button variant="outline" onClick={() => setIsEditEventOpen(false)}>
+                Hủy
+              </Button>
+              <Button onClick={handleEditEvent} className="bg-gradient-to-r from-blue-600 to-purple-600" disabled={isSubmitting}>
+                {isSubmitting ? 'Đang cập nhật...' : 'Cập nhật'}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

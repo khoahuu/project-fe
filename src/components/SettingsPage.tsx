@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
+import { useTheme } from '../contexts/ThemeContext';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -11,7 +12,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Slider } from './ui/slider';
 import { User, Mail, Phone, Building, Lock, Bell, Shield, Palette, Globe, Moon, Sun, Monitor, Save, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
+import axios from 'axios';
 import type { UserData } from './AuthPage';
+
+const API_URL = 'http://localhost:8081/api/users';
 
 interface SettingsPageProps {
   user: UserData;
@@ -19,10 +23,20 @@ interface SettingsPageProps {
 }
 
 export function SettingsPage({ user, onUpdateUser }: SettingsPageProps) {
-  const [formData, setFormData] = useState(user);
+  const [formData, setFormData] = useState({
+    ...user,
+    phone: user.phone || '',
+    avatarUrl: (user as any).avatarUrl || '',
+  });
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [isUpdating, setIsUpdating] = useState(false);
+  const [avatarFile, setAvatarFile] = useState<File | null>(null);
+  const [avatarPreview, setAvatarPreview] = useState<string>((user as any).avatarUrl || '');
   
   // Theme settings
-  const [theme, setTheme] = useState<'light' | 'dark' | 'system'>('light');
+  const { theme, setTheme } = useTheme();
   const [accentColor, setAccentColor] = useState('#3b82f6');
   
   // Display settings
@@ -45,10 +59,180 @@ export function SettingsPage({ user, onUpdateUser }: SettingsPageProps) {
   const [showOnlineStatus, setShowOnlineStatus] = useState(true);
   const [allowAnalytics, setAllowAnalytics] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleAvatarChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      if (file.size > 5 * 1024 * 1024) {
+        toast.error('Ảnh không được vượt quá 5MB!');
+        return;
+      }
+      setAvatarFile(file);
+      
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const img = new Image();
+        img.onload = () => {
+          const canvas = document.createElement('canvas');
+          const maxSize = 200;
+          let width = img.width;
+          let height = img.height;
+          
+          if (width > height) {
+            if (width > maxSize) {
+              height *= maxSize / width;
+              width = maxSize;
+            }
+          } else {
+            if (height > maxSize) {
+              width *= maxSize / height;
+              height = maxSize;
+            }
+          }
+          
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          ctx?.drawImage(img, 0, 0, width, height);
+          
+          setAvatarPreview(canvas.toDataURL('image/jpeg', 0.7));
+        };
+        img.src = reader.result as string;
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    onUpdateUser(formData);
-    toast.success('Thông tin tài khoản đã được cập nhật!');
+    setIsUpdating(true);
+    try {
+      const token = localStorage.getItem('token');
+
+      // Update user info with avatar
+      const response = await axios.put(
+        `${API_URL}/${user.id}`,
+        {
+          fullName: formData.name,
+          phone: formData.phone || null,
+          avatarUrl: avatarPreview || null,
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+
+      if (response.data) {
+        const updatedData = {
+          ...user,
+          name: response.data.fullName,
+          fullName: response.data.fullName,
+          phone: response.data.phone,
+          avatarUrl: response.data.avatarUrl,
+        };
+        setFormData({
+          ...formData,
+          name: response.data.fullName,
+          phone: response.data.phone,
+          avatarUrl: response.data.avatarUrl,
+        });
+        setAvatarPreview(response.data.avatarUrl || '');
+        setAvatarFile(null);
+        onUpdateUser(updatedData);
+        toast.success('Thông tin tài khoản đã được cập nhật!');
+      }
+    } catch (error: any) {
+      console.error('Error updating user:', error);
+
+      // If server rejects multipart/form-data (415), retry by sending JSON with base64 avatar
+      if (error.response?.status === 415 && avatarPreview) {
+        console.warn('Server returned 415. Retrying with JSON base64 payload.');
+        try {
+          const token = localStorage.getItem('token');
+          const retry = await axios.put(
+            `${API_URL}/${user.id}`,
+            {
+              fullName: formData.name,
+              phone: formData.phone || null,
+              avatarUrl: avatarPreview || null,
+            },
+            {
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+            }
+          );
+
+          if (retry.data) {
+            const updatedData = {
+              ...formData,
+              name: retry.data.fullName,
+              phone: retry.data.phone,
+              avatarUrl: retry.data.avatarUrl,
+            };
+            setFormData(updatedData);
+            setAvatarPreview(retry.data.avatarUrl || '');
+            setAvatarFile(null);
+            onUpdateUser(updatedData);
+            toast.success('Thông tin tài khoản đã được cập nhật (fallback JSON)!');
+            return;
+          }
+        } catch (err2: any) {
+          console.error('Retry with JSON failed:', err2);
+          toast.error(err2.response?.data?.message || err2.message || 'Có lỗi xảy ra khi gửi fallback JSON!');
+        }
+      }
+
+      toast.error(error.response?.data?.message || error.message || 'Có lỗi xảy ra khi cập nhật thông tin!');
+    } finally {
+      setIsUpdating(false);
+    }
+  };
+
+  const handleChangePassword = async () => {
+    if (!currentPassword || !newPassword || !confirmPassword) {
+      toast.error('Vui lòng điền đầy đủ thông tin!');
+      return;
+    }
+
+    if (newPassword !== confirmPassword) {
+      toast.error('Mật khẩu mới không khớp!');
+      return;
+    }
+
+    if (newPassword.length < 6) {
+      toast.error('Mật khẩu mới phải có ít nhất 6 ký tự!');
+      return;
+    }
+
+    setIsUpdating(true);
+    try {
+      const token = localStorage.getItem('token');
+      await axios.post(
+        `${API_URL}/${user.id}/change-password`,
+        {
+          oldPassword: currentPassword,
+          newPassword: newPassword,
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+
+      toast.success('Mật khẩu đã được cập nhật!');
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+    } catch (error: any) {
+      console.error('Error changing password:', error);
+      toast.error(error.response?.data?.message || 'Có lỗi xảy ra khi đổi mật khẩu!');
+    } finally {
+      setIsUpdating(false);
+    }
   };
 
   const handleChange = (field: keyof UserData, value: string) => {
@@ -64,10 +248,11 @@ export function SettingsPage({ user, onUpdateUser }: SettingsPageProps) {
       .slice(0, 2);
   };
 
-  const handleSaveSettings = () => {
-    // Apply font size to root
+  useEffect(() => {
     document.documentElement.style.setProperty('--font-size', `${fontSize}px`);
-    
+  }, [fontSize]);
+
+  const handleSaveSettings = () => {
     toast.success('Đã lưu cài đặt thành công!');
   };
 
@@ -86,8 +271,6 @@ export function SettingsPage({ user, onUpdateUser }: SettingsPageProps) {
     setTimeFormat('24h');
     setShowOnlineStatus(true);
     setAllowAnalytics(false);
-    
-    document.documentElement.style.setProperty('--font-size', '16px');
     
     toast.success('Đã đặt lại cài đặt về mặc định!');
   };
@@ -113,17 +296,37 @@ export function SettingsPage({ user, onUpdateUser }: SettingsPageProps) {
       <Card>
         <CardContent className="pt-6">
           <div className="flex items-center gap-6">
-            <Avatar className="w-20 h-20">
-              <AvatarFallback className="bg-gradient-to-br from-blue-600 to-purple-600 text-white text-2xl">
-                {getInitials(formData.name)}
-              </AvatarFallback>
-            </Avatar>
+            <div className="relative">
+              <Avatar className="w-20 h-20">
+                {avatarPreview ? (
+                  <img src={avatarPreview} alt="Avatar" className="w-full h-full object-cover" />
+                ) : (
+                  <AvatarFallback className="bg-gradient-to-br from-blue-600 to-purple-600 text-white text-2xl">
+                    {getInitials(formData.name)}
+                  </AvatarFallback>
+                )}
+              </Avatar>
+            </div>
             <div className="flex-1">
               <h3 className="text-gray-900">{formData.name}</h3>
               <p className="text-gray-600 mb-2">{formData.email}</p>
-              <Button variant="outline" size="sm">
+              <input
+                type="file"
+                id="avatar-upload"
+                accept="image/*"
+                className="hidden"
+                onChange={handleAvatarChange}
+              />
+              <Button 
+                variant="outline" 
+                size="sm"
+                onClick={() => document.getElementById('avatar-upload')?.click()}
+              >
                 Thay đổi ảnh đại diện
               </Button>
+              {avatarFile && (
+                <p className="text-xs text-gray-500 mt-1">Đã chọn: {avatarFile.name}</p>
+              )}
             </div>
           </div>
         </CardContent>
@@ -192,45 +395,27 @@ export function SettingsPage({ user, onUpdateUser }: SettingsPageProps) {
                         onChange={(e) => handleChange('email', e.target.value)}
                         className="pl-10"
                         required
+                        disabled
                       />
                     </div>
                   </div>
-                  <div>
+                  <div className="col-span-2">
                     <Label htmlFor="phone">Số điện thoại</Label>
                     <div className="relative">
                       <Phone className="absolute left-3 top-3 h-4 w-4 text-gray-400" />
                       <Input
                         id="phone"
-                        value={formData.phone || ''}
+                        value={formData.phone}
                         onChange={(e) => handleChange('phone', e.target.value)}
                         className="pl-10"
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <Label htmlFor="role">Vai trò</Label>
-                    <Input
-                      id="role"
-                      value={formData.role || ''}
-                      onChange={(e) => handleChange('role', e.target.value)}
-                    />
-                  </div>
-                  <div className="col-span-2">
-                    <Label htmlFor="company">Công ty</Label>
-                    <div className="relative">
-                      <Building className="absolute left-3 top-3 h-4 w-4 text-gray-400" />
-                      <Input
-                        id="company"
-                        value={formData.company || ''}
-                        onChange={(e) => handleChange('company', e.target.value)}
-                        className="pl-10"
+                        placeholder="Nhập số điện thoại"
                       />
                     </div>
                   </div>
                 </div>
                 <div className="flex justify-end gap-2 pt-4">
-                  <Button type="submit">
-                    Lưu thay đổi
+                  <Button type="submit" disabled={isUpdating}>
+                    {isUpdating ? 'Đang lưu...' : 'Lưu thay đổi'}
                   </Button>
                 </div>
               </form>
@@ -255,6 +440,8 @@ export function SettingsPage({ user, onUpdateUser }: SettingsPageProps) {
                     type="password"
                     placeholder="••••••••"
                     className="pl-10"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
                   />
                 </div>
               </div>
@@ -267,6 +454,8 @@ export function SettingsPage({ user, onUpdateUser }: SettingsPageProps) {
                     type="password"
                     placeholder="••••••••"
                     className="pl-10"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
                   />
                 </div>
               </div>
@@ -279,13 +468,16 @@ export function SettingsPage({ user, onUpdateUser }: SettingsPageProps) {
                     type="password"
                     placeholder="••••••••"
                     className="pl-10"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
                   />
                 </div>
               </div>
               <Button
-                onClick={() => toast.success('Mật khẩu đã được cập nhật!')}
+                onClick={handleChangePassword}
+                disabled={isUpdating}
               >
-                Cập nhật mật khẩu
+                {isUpdating ? 'Đang cập nhật...' : 'Cập nhật mật khẩu'}
               </Button>
             </CardContent>
           </Card>

@@ -138,16 +138,16 @@ export function TaskDetailDialog({ task, project, isOpen, onClose }: TaskDetailD
               </Card>
             )}
 
-            {/* Assignee */}
+            {/* Status */}
             <Card>
               <CardContent className="p-4">
                 <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-lg bg-purple-50 flex items-center justify-center">
-                    <User className="w-5 h-5 text-purple-600" />
+                  <div className="w-10 h-10 rounded-lg bg-blue-50 flex items-center justify-center">
+                    {getStatusIcon(task.status)}
                   </div>
                   <div>
-                    <p className="text-gray-500 text-xs">Người thực hiện</p>
-                    <p className="text-gray-900 text-sm">{task.assignee}</p>
+                    <p className="text-gray-500 text-xs">Trạng thái</p>
+                    <p className="text-gray-900 text-sm">{task.status}</p>
                   </div>
                 </div>
               </CardContent>
